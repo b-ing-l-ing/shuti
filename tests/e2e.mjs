@@ -1,0 +1,405 @@
+// 端到端验证：本机静态服务 + 本机 Chrome（playwright-core）
+// 运行: node tests/e2e.mjs
+import http from 'node:http';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import assert from 'node:assert/strict';
+import { chromium } from 'playwright-core';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
+  '.png': 'image/png',
+  '.svg': 'image/svg+xml',
+  '.ico': 'image/x-icon',
+};
+
+function startServer() {
+  const server = http.createServer(async (req, res) => {
+    try {
+      const urlPath = decodeURIComponent(new URL(req.url, 'http://x').pathname);
+      const rel = urlPath === '/' ? 'index.html' : urlPath.replace(/^\/+/, '');
+      const file = path.resolve(ROOT, rel);
+      if (!file.startsWith(ROOT)) {
+        res.writeHead(403);
+        res.end();
+        return;
+      }
+      const data = await fs.readFile(file);
+      res.writeHead(200, {
+        'Content-Type': MIME[path.extname(file).toLowerCase()] || 'application/octet-stream',
+        'Cache-Control': 'no-store',
+      });
+      res.end(data);
+    } catch {
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('not found');
+    }
+  });
+  return new Promise((resolve) => {
+    server.listen(0, '127.0.0.1', () => resolve({ server, port: server.address().port }));
+  });
+}
+
+const bank = JSON.parse(
+  (await fs.readFile(path.join(ROOT, 'data.js'), 'utf8'))
+    .replace(/^window\.QUESTION_BANK\s*=\s*/, '')
+    .replace(/;\s*$/, ''),
+);
+const ALL = bank.units.flatMap((u) => u.questions);
+const BY_ID = new Map(ALL.map((q) => [q.id, q]));
+const LETTERS = ['A', 'B', 'C', 'D'];
+
+const norm = (s) => (s || '').replace(/\s+/g, ' ').trim();
+
+async function newPage(browser, { seed = null, viewport = { width: 390, height: 844 } } = {}) {
+  const ctx = await browser.newContext({ viewport, locale: 'zh-CN' });
+  if (seed !== null) {
+    await ctx.addInitScript((raw) => {
+      if (!sessionStorage.getItem('__seeded')) {
+        localStorage.setItem('shuti.session.v1', raw);
+        sessionStorage.setItem('__seeded', '1');
+      }
+    }, seed);
+  }
+  const page = await ctx.newPage();
+  page._errors = [];
+  page.on('pageerror', (e) => page._errors.push(String(e)));
+  return { ctx, page };
+}
+
+async function openApp(page, base) {
+  await page.goto(base + '/index.html', { waitUntil: 'load' });
+  await page.waitForSelector('#view-quiz', { timeout: 5000 });
+}
+
+async function optionState(page, letter) {
+  return page.evaluate((l) => {
+    const el = document.querySelector(`#quiz-options .option[data-letter="${l}"]`);
+    if (!el) return null;
+    return {
+      selected: el.classList.contains('is-selected'),
+      correct: el.classList.contains('is-correct'),
+      wrong: el.classList.contains('is-wrong'),
+      disabled: el.disabled === true || el.getAttribute('aria-disabled') === 'true',
+      text: el.textContent.replace(/\s+/g, ' ').trim(),
+    };
+  }, letter);
+}
+
+async function allOptionStates(page) {
+  const out = {};
+  for (const l of LETTERS) out[l] = await optionState(page, l);
+  return out;
+}
+
+async function readSession(page) {
+  return page.evaluate(() => JSON.parse(localStorage.getItem('shuti.session.v1') || 'null'));
+}
+
+function makeSession(ids, index = 0, answers = {}) {
+  return JSON.stringify({ v: 1, ids, index, answers });
+}
+
+// 固定夹具题：单选(错选) / 单选(答对) / 多选(漏选+错选)
+const qSingleA = ALL.find((q) => q.type === 'single' && q.answer === 'C');
+const qSingleB = ALL.find((q) => q.type === 'single' && q.answer === 'A');
+const qMulti = ALL.find((q) => q.type === 'multi' && q.answer.length === 2);
+const multiWrong = LETTERS.find((l) => !qMulti.answer.includes(l));
+assert.ok(qSingleA && qSingleB && qMulti && multiWrong, '夹具题查找失败');
+
+const { server, port } = await startServer();
+const base = `http://127.0.0.1:${port}`;
+const browser = await chromium.launch({ channel: 'chrome', headless: true });
+let failures = 0;
+
+async function run(name, fn) {
+  const t0 = Date.now();
+  try {
+    await fn();
+    console.log(`✓ ${name} (${Date.now() - t0}ms)`);
+  } catch (err) {
+    failures += 1;
+    console.error(`✗ ${name}\n  ${(err && err.stack) || err}`);
+  }
+}
+
+// ---------- 用例 ----------
+
+await run('首次进入：自动抽 100 道不重复题，页面与题库一致', async () => {
+  const { ctx, page } = await newPage(browser);
+  try {
+    await openApp(page, base);
+    const session = await readSession(page);
+    assert.ok(session, '应写入会话');
+    assert.equal(session.ids.length, 100);
+    assert.equal(new Set(session.ids).size, 100, '100 题不重复');
+    assert.ok(session.ids.every((id) => BY_ID.has(id)), '题目都在题库中');
+    assert.equal(norm(await page.locator('#quiz-progress').textContent()), '第 1 / 100 题');
+    assert.equal(norm(await page.locator('#quiz-wrong').textContent()), '错 0 题');
+    const q = BY_ID.get(session.ids[0]);
+    assert.equal(norm(await page.locator('#quiz-stem').textContent()), norm(q.stem));
+    for (const l of LETTERS) {
+      const st = await optionState(page, l);
+      assert.ok(st.text.includes(q.options[l]), `选项 ${l} 文本应与题库一致`);
+      assert.equal(st.selected, false);
+      assert.equal(st.correct, false);
+      assert.equal(st.wrong, false);
+    }
+    assert.equal(norm(await page.locator('#quiz-type').textContent()), q.type === 'single' ? '单选题' : '多选题');
+    assert.equal(await page.locator('#btn-confirm').isDisabled(), true, '未选择时确认禁用');
+    assert.equal(await page.locator('#btn-prev').isDisabled(), true, '第一题上一页禁用');
+    assert.equal(await page.locator('#quiz-feedback').isVisible(), false, '未确认不显示结果条');
+    assert.equal(await page.locator('#result-modal').isVisible(), false);
+    assert.deepEqual(page._errors, []);
+  } finally {
+    await ctx.close();
+  }
+});
+
+await run('单选：错选标红并标出正确项；确认后锁定；计数/翻页/刷新恢复', async () => {
+  const ids = [qSingleA.id, qSingleB.id, qMulti.id];
+  const { ctx, page } = await newPage(browser, { seed: makeSession(ids) });
+  try {
+    await openApp(page, base);
+    assert.equal(norm(await page.locator('#quiz-progress').textContent()), '第 1 / 3 题');
+    assert.equal(norm(await page.locator('#quiz-type').textContent()), '单选题');
+
+    // q1: 答案为 C，选 A（错）
+    await page.locator('#quiz-options .option[data-letter="A"]').click();
+    let st = await allOptionStates(page);
+    assert.equal(st.A.selected, true);
+    assert.equal(st.C.selected, false);
+    assert.equal(await page.locator('#btn-confirm').isDisabled(), false);
+    // 单选切换选择
+    await page.locator('#quiz-options .option[data-letter="B"]').click();
+    st = await allOptionStates(page);
+    assert.equal(st.A.selected, false, '单选再点别的应切换');
+    assert.equal(st.B.selected, true);
+    await page.locator('#quiz-options .option[data-letter="A"]').click();
+
+    await page.locator('#btn-confirm').click();
+    st = await allOptionStates(page);
+    assert.equal(st.C.correct, true, '正确项应淡绿');
+    assert.equal(st.A.wrong, true, '错选项应标红');
+    assert.equal(st.A.correct, false);
+    assert.equal(st.B.wrong, false);
+    assert.equal(st.D.wrong, false);
+    const fb = norm(await page.locator('#quiz-feedback').textContent());
+    assert.match(fb, /回答错误/);
+    assert.match(fb, /正确答案：C/);
+    assert.equal(await page.locator('#btn-confirm').isDisabled(), true, '确认后锁定');
+    assert.equal(norm(await page.locator('#quiz-wrong').textContent()), '错 1 题');
+
+    // 锁定后点击其它选项不应改变结果
+    await page.locator('#quiz-options .option[data-letter="D"]').click({ force: true }).catch(() => {});
+    const stLocked = await allOptionStates(page);
+    assert.equal(stLocked.D.selected, false);
+    assert.equal(stLocked.D.wrong, false);
+    assert.equal(stLocked.C.correct, true);
+
+    // q2: 答对
+    await page.locator('#btn-next').click();
+    assert.equal(norm(await page.locator('#quiz-progress').textContent()), '第 2 / 3 题');
+    assert.equal(norm(await page.locator('#quiz-stem').textContent()), norm(qSingleB.stem));
+    await page.locator('#quiz-options .option[data-letter="A"]').click();
+    await page.locator('#btn-confirm').click();
+    st = await allOptionStates(page);
+    assert.equal(st.A.correct, true);
+    assert.equal(LETTERS.some((l) => st[l].wrong), false, '答对时不应有红标');
+    assert.match(norm(await page.locator('#quiz-feedback').textContent()), /回答正确/);
+    assert.equal(norm(await page.locator('#quiz-wrong').textContent()), '错 1 题', '答对不加错题数');
+
+    // q3: 多选 —— 漏选一个正确项 + 选一个错误项
+    await page.locator('#btn-next').click();
+    assert.equal(norm(await page.locator('#quiz-progress').textContent()), '第 3 / 3 题');
+    assert.equal(norm(await page.locator('#quiz-type').textContent()), '多选题');
+    assert.equal(norm(await page.locator('#btn-next').textContent()), '完成');
+    const a0 = qMulti.answer[0];
+    await page.locator(`#quiz-options .option[data-letter="${a0}"]`).click();
+    await page.locator(`#quiz-options .option[data-letter="${multiWrong}"]`).click();
+    st = await allOptionStates(page);
+    assert.equal(st[a0].selected, true);
+    assert.equal(st[multiWrong].selected, true, '多选可同时选中多个');
+    await page.locator('#btn-confirm').click();
+    st = await allOptionStates(page);
+    for (const l of qMulti.answer) assert.equal(st[l].correct, true, `多选正确项 ${l} 应标绿`);
+    assert.equal(st[multiWrong].wrong, true, '多选选中的错误项标红');
+    assert.match(norm(await page.locator('#quiz-feedback').textContent()), new RegExp(`正确答案：${qMulti.answer}`));
+    assert.equal(norm(await page.locator('#quiz-wrong').textContent()), '错 2 题');
+
+    // 回看：上一页状态保留
+    await page.locator('#btn-prev').click();
+    assert.equal(norm(await page.locator('#quiz-progress').textContent()), '第 2 / 3 题');
+    st = await allOptionStates(page);
+    assert.equal(st.A.correct, true);
+    assert.match(norm(await page.locator('#quiz-feedback').textContent()), /回答正确/);
+    await page.locator('#btn-prev').click();
+    assert.equal(norm(await page.locator('#quiz-progress').textContent()), '第 1 / 3 题');
+    st = await allOptionStates(page);
+    assert.equal(st.A.wrong, true);
+    assert.equal(st.C.correct, true);
+    assert.equal(await page.locator('#btn-prev').isDisabled(), true, '第一题上一页禁用');
+
+    // 翻到第 2 题后刷新，验证恢复
+    await page.locator('#btn-next').click();
+    await page.reload({ waitUntil: 'load' });
+    await page.waitForSelector('#view-quiz');
+    assert.equal(norm(await page.locator('#quiz-progress').textContent()), '第 2 / 3 题');
+    assert.equal(norm(await page.locator('#quiz-wrong').textContent()), '错 2 题');
+    st = await allOptionStates(page);
+    assert.equal(st.A.correct, true);
+    assert.equal(await page.locator('#btn-confirm').isDisabled(), true);
+    assert.deepEqual(page._errors, []);
+  } finally {
+    await ctx.close();
+  }
+});
+
+await run('完成最后一道题出成绩；未答完可继续答题；再抽一套重开 100 题', async () => {
+  const ids = [qSingleA.id, qSingleB.id];
+  const { ctx, page } = await newPage(browser, { seed: makeSession(ids) });
+  try {
+    await openApp(page, base);
+    // 直接翻到最后一题不答题，点“完成”
+    await page.locator('#btn-next').click();
+    await page.locator('#btn-next').click();
+    assert.equal(norm(await page.locator('#btn-next').textContent()), '完成');
+    assert.equal(await page.locator('#result-modal').isVisible(), true, '最后一道点完成应出成绩');
+    assert.equal(norm(await page.locator('#result-answered').textContent()), '0 / 2');
+    assert.equal(await page.locator('#btn-continue').isVisible(), true, '有未答题时显示继续答题');
+    await page.locator('#btn-continue').click();
+    assert.equal(await page.locator('#result-modal').isVisible(), false);
+    assert.equal(norm(await page.locator('#quiz-progress').textContent()), '第 2 / 2 题');
+
+    // 回去答完两题（q2 对、q1 错）
+    await page.locator('#quiz-options .option[data-letter="A"]').click();
+    await page.locator('#btn-confirm').click();
+    await page.locator('#btn-prev').click();
+    await page.locator('#quiz-options .option[data-letter="A"]').click();
+    await page.locator('#btn-confirm').click();
+    await page.locator('#btn-next').click();
+    await page.locator('#btn-next').click();
+    assert.equal(await page.locator('#result-modal').isVisible(), true);
+    assert.equal(norm(await page.locator('#result-answered').textContent()), '2 / 2');
+    assert.equal(norm(await page.locator('#result-correct').textContent()), '1');
+    assert.equal(norm(await page.locator('#result-wrong').textContent()), '1');
+    assert.equal(norm(await page.locator('#result-rate').textContent()), '50%');
+    assert.equal(await page.locator('#btn-continue').isVisible(), false);
+
+    // 再抽一套
+    await page.locator('#btn-redraw').click();
+    assert.equal(await page.locator('#result-modal').isVisible(), false);
+    assert.equal(norm(await page.locator('#quiz-progress').textContent()), '第 1 / 100 题');
+    assert.equal(norm(await page.locator('#quiz-wrong').textContent()), '错 0 题');
+    const session = await readSession(page);
+    assert.equal(session.ids.length, 100);
+    assert.equal(new Set(session.ids).size, 100);
+    assert.deepEqual(session.answers, {});
+    assert.deepEqual(page._errors, []);
+  } finally {
+    await ctx.close();
+  }
+});
+
+await run('损坏的 localStorage 会话静默重置为新会话，不白屏', async () => {
+  for (const raw of ['{bad json', JSON.stringify({ v: 1, ids: ['ghost-1'], index: 0, answers: {} })]) {
+    const { ctx, page } = await newPage(browser, { seed: raw });
+    try {
+      await openApp(page, base);
+      assert.equal(norm(await page.locator('#quiz-progress').textContent()), '第 1 / 100 题');
+      const session = await readSession(page);
+      assert.equal(session.ids.length, 100);
+      assert.deepEqual(page._errors, []);
+    } finally {
+      await ctx.close();
+    }
+  }
+});
+
+await run('题库：按 8 个单元浏览，单选/多选切换，正确答案高亮与答案标注', async () => {
+  const { ctx, page } = await newPage(browser);
+  try {
+    await openApp(page, base);
+    await page.locator('[data-tab="bank"]').click();
+    assert.equal(await page.locator('#view-bank').isVisible(), true);
+    assert.equal(await page.locator('#view-quiz').isVisible(), false);
+    assert.equal(await page.locator('#bank-list .unit-card').count(), 8);
+    const first = page.locator('#bank-list .unit-card[data-unit="u0"]');
+    assert.match(norm(await first.textContent()), /导论/);
+    assert.match(norm(await first.textContent()), /单选 22/);
+    assert.match(norm(await first.textContent()), /多选 13/);
+
+    await first.click();
+    assert.equal(await page.locator('#view-bank-detail').isVisible(), true);
+    assert.match(norm(await page.locator('#bank-detail-title').textContent()), /导论/);
+    // 默认单选
+    const singleQs = bank.units[0].questions.filter((q) => q.type === 'single');
+    assert.equal(await page.locator('#bank-questions .bank-question').count(), singleQs.length);
+    assert.match(norm(await page.locator('#bank-tabs [data-type="single"]').textContent()), /单选题.*22/);
+    const card0 = page.locator('#bank-questions .bank-question').first();
+    assert.match(norm(await card0.textContent()), /马克思主义是/);
+    assert.match(norm(await card0.locator('.bank-answer').textContent()), /答案：A/);
+    assert.equal(await card0.locator('.bank-option.is-correct').count(), 1, '正确答案选项高亮');
+    assert.match(norm(await card0.locator('.bank-option.is-correct').textContent()), /无产阶级思想的科学体系/);
+
+    // 切到多选
+    await page.locator('#bank-tabs [data-type="multi"]').click();
+    const multiQs = bank.units[0].questions.filter((q) => q.type === 'multi');
+    assert.equal(await page.locator('#bank-questions .bank-question').count(), multiQs.length);
+    const m0 = page.locator('#bank-questions .bank-question').first();
+    const firstMulti = multiQs[0];
+    assert.match(norm(await m0.locator('.bank-answer').textContent()), new RegExp(`答案：${firstMulti.answer}`));
+    assert.equal(await m0.locator('.bank-option.is-correct').count(), firstMulti.answer.length);
+
+    // 返回再进另一单元
+    await page.locator('#btn-bank-back').click();
+    assert.equal(await page.locator('#view-bank').isVisible(), true);
+    await page.locator('#bank-list .unit-card[data-unit="u5"]').click();
+    assert.match(norm(await page.locator('#bank-detail-title').textContent()), /第五章/);
+    assert.equal(await page.locator('#bank-questions .bank-question').count(), 33);
+    // 切回刷题
+    await page.locator('[data-tab="quiz"]').click();
+    assert.equal(await page.locator('#view-quiz').isVisible(), true);
+    assert.deepEqual(page._errors, []);
+  } finally {
+    await ctx.close();
+  }
+});
+
+await run('390×844 手机视口：刷题/题库/详情均无横向溢出', async () => {
+  const { ctx, page } = await newPage(browser);
+  try {
+    await openApp(page, base);
+    const noOverflow = async (label) => {
+      const { scrollW, clientW } = await page.evaluate(() => ({
+        scrollW: document.documentElement.scrollWidth,
+        clientW: document.documentElement.clientWidth,
+      }));
+      assert.ok(scrollW <= clientW, `${label} 横向溢出: scrollWidth=${scrollW} clientWidth=${clientW}`);
+    };
+    await noOverflow('刷题页');
+    await page.locator('[data-tab="bank"]').click();
+    await noOverflow('题库页');
+    await page.locator('#bank-list .unit-card[data-unit="u1"]').click();
+    await noOverflow('题库详情');
+    assert.deepEqual(page._errors, []);
+  } finally {
+    await ctx.close();
+  }
+});
+
+await browser.close();
+server.close();
+
+if (failures > 0) {
+  console.error(`\n${failures} 个 E2E 用例失败`);
+  process.exit(1);
+}
+console.log('\n全部 E2E 用例通过');

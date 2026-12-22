@@ -6,5 +6,8 @@
     "test:core": "node --test tests/quiz-core.test.mjs",
     "test:e2e": "node tests/e2e.mjs",
     "test:parse": "python -m pytest tests/test_parse_docx.py -q"
+  },
+  "devDependencies": {
+    "playwright-core": "^1.66.1"
   }
 }
