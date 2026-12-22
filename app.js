@@ -20,6 +20,7 @@ const $ = (selector) => document.querySelector(selector);
 
 let session = null;
 let bankDetail = { unitId: null, type: 'single' };
+let modalOpenedAt = 0;
 /** 已选但未确认的草稿：questionId -> "AB" */
 const drafts = new Map();
 
@@ -168,6 +169,8 @@ function onConfirm() {
   drafts.delete(q.id);
   saveSession();
   renderQuiz();
+  // 全部答完时自动弹出成绩
+  if (answerStats(session).remaining === 0) openResult();
 }
 
 function goPrev() {
@@ -204,6 +207,7 @@ function openResult() {
   $('#result-ring').style.setProperty('--pct', `${rate}%`);
   $('#btn-continue').hidden = stats.remaining === 0;
 
+  modalOpenedAt = Date.now();
   $('#result-modal').hidden = false;
   document.body.classList.add('modal-open');
 }
@@ -369,7 +373,8 @@ function bindEvents() {
   $('#btn-close-result').addEventListener('click', closeResult);
   $('#btn-redraw').addEventListener('click', onRedraw);
   $('#result-modal').addEventListener('click', (event) => {
-    if (event.target === $('#result-modal')) closeResult();
+    // 刚打开时忽略遮罩点击：防止连点“完成”的第二击把弹层立刻关掉
+    if (event.target === $('#result-modal') && Date.now() - modalOpenedAt > 400) closeResult();
   });
   document.addEventListener('keydown', (event) => {
     if (event.key === 'Escape' && !$('#result-modal').hidden) closeResult();

@@ -13,7 +13,7 @@ python -m http.server 8000
 # 打开 http://localhost:8000/
 ```
 
-> Service Worker / 离线能力需要 `https` 或 `localhost`；直接双击 `index.html`（`file://`）也能刷题，但无法安装与离线缓存。
+> 请通过 `http(s)` 或 `localhost` 访问（上面的本地服务或部署后的 GitHub Pages）；直接双击 `index.html`（`file://`）会因浏览器限制无法加载模块脚本。Service Worker / 离线能力需要 `https` 或 `localhost`。
 
 ## 部署到 GitHub Pages
 

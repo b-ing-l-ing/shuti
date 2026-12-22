@@ -26,6 +26,8 @@ SEC_RE = re.compile(
 )
 Q_START_RE = re.compile(r"^(\d+)\s*[．.、]\s*(.*)$")
 ANS_RE = re.compile(r"(\d+)\s*[．.、]\s*([A-D]+)")
+# 源文档个别题干括号里预填了答案字母，如 "(  D )"
+BLANK_LETTER_RE = re.compile(r"([（(])\s*([A-D])\s*([）)])")
 # 多个空格后紧跟题号：两题粘在同一段的情况
 EMBEDDED_Q_RE = re.compile(r"[\s　]{3,}(\d{1,3})\s*[．.、]")
 SECTION_KEYS = {
@@ -51,7 +53,12 @@ def normalize_title(raw: str) -> tuple[str, str]:
 
 
 def _find_marker(line: str, letter: str, pos: int):
-    pat = re.compile(r"(?:^|(?<=[\s　]))" + letter + r"\s*[．.、，:：]?\s*")
+    """匹配选项字母标记：前有空白/行首，字母后紧跟标点或直接跟非空白内容。
+
+    不允许“字母 + 空白 + 普通文字”（如引用文字中的 “B 为基础”），
+    避免把选项文本里的引用误拆成新选项。
+    """
+    pat = re.compile(r"(?:^|(?<=[\s　]))" + letter + r"(?:\s*[．.、，:：]|(?=[^\s　]))\s*")
     return pat.search(line, pos)
 
 
@@ -230,6 +237,15 @@ def _parse_answers(block: dict) -> dict[str, dict[int, str]]:
     return out
 
 
+def strip_prefilled_answer(stem: str, answer: str) -> str:
+    """把题干括号中与标准答案一致的预填字母清空，如 “(  D )” → “(   )”。"""
+
+    def repl(m):
+        return f"{m.group(1)}   {m.group(3)}" if m.group(2) in answer else m.group(0)
+
+    return BLANK_LETTER_RE.sub(repl, stem)
+
+
 def validate_bank(bank: dict) -> list[str]:
     errors: list[str] = []
     total_single = total_multi = 0
@@ -242,13 +258,22 @@ def validate_bank(bank: dict) -> list[str]:
             seen_ids.add(qid)
             if not q["stem"].strip():
                 errors.append(f"{qid}: 题干为空")
-            if list(q["options"].keys()) != list(LETTERS):
+            if "".join(q["options"].keys()) != LETTERS:
                 errors.append(f"{qid}: 选项不完整 {sorted(q['options'].keys())}")
-            for letter, text in q["options"].items():
+            for letter in LETTERS:
+                if _find_marker(q["stem"], letter, 0):
+                    errors.append(f"{qid}: 题干残留选项标记 {letter}: {q['stem'][:40]!r}")
+                    break
+            if BLANK_LETTER_RE.search(q["stem"]):
+                errors.append(f"{qid}: 题干括号内含单个选项字母（疑似答案泄漏）: {q['stem'][:40]!r}")
+            for idx, letter in enumerate(LETTERS):
+                text = q["options"].get(letter, "")
                 if not text.strip():
                     errors.append(f"{qid}: 选项 {letter} 为空")
-                if re.search(r"(?:^|\s)[A-D]\s*[．.、]\s*\S", text):
-                    errors.append(f"{qid}: 选项 {letter} 残留选项标记: {text[:40]!r}")
+                for later in LETTERS[idx + 1:]:
+                    if _find_marker(text, later, 0):
+                        errors.append(f"{qid}: 选项 {letter} 残留后续选项标记 {later}: {text[:40]!r}")
+                        break
             ans = q["answer"]
             if not ans or "".join(sorted(set(ans))) != ans or any(c not in LETTERS for c in ans):
                 errors.append(f"{qid}: 答案非法 {ans!r}")
@@ -304,6 +329,7 @@ def parse_docx(docx_path: str) -> dict:
                 extra = sorted(set(nums) - expected)
                 raise ValueError(f"{head} {st} 题号与答案不匹配: 缺 {missing}, 多 {extra}")
             for q in parsed:
+                q["stem"] = strip_prefilled_answer(q["stem"], ans[st][q["num"]])
                 questions.append({
                     "id": f"u{idx}-{short}-{q['num']}",
                     "type": st,

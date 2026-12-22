@@ -242,6 +242,15 @@ await run('单选：错选标红并标出正确项；确认后锁定；计数/�
     assert.match(norm(await page.locator('#quiz-feedback').textContent()), new RegExp(`正确答案：${qMulti.answer}`));
     assert.equal(norm(await page.locator('#quiz-wrong').textContent()), '错 2 题');
 
+    // 3 题全部答完：自动弹出成绩弹层
+    assert.equal(await page.locator('#result-modal').isVisible(), true, '全部答完应自动出成绩');
+    assert.equal(norm(await page.locator('#result-answered').textContent()), '3 / 3');
+    assert.equal(norm(await page.locator('#result-correct').textContent()), '1');
+    assert.equal(norm(await page.locator('#result-wrong').textContent()), '2');
+    assert.equal(await page.locator('#btn-continue').isVisible(), false);
+    await page.locator('#btn-close-result').click();
+    assert.equal(await page.locator('#result-modal').isVisible(), false);
+
     // 回看：上一页状态保留
     await page.locator('#btn-prev').click();
     assert.equal(norm(await page.locator('#quiz-progress').textContent()), '第 2 / 3 题');
@@ -286,15 +295,14 @@ await run('完成最后一道题出成绩；未答完可继续答题；再抽一
     assert.equal(await page.locator('#result-modal').isVisible(), false);
     assert.equal(norm(await page.locator('#quiz-progress').textContent()), '第 2 / 2 题');
 
-    // 回去答完两题（q2 对、q1 错）
+    // 回去答完两题（q2 对、q1 错）；q1 是最后一道未答题且不在末页
     await page.locator('#quiz-options .option[data-letter="A"]').click();
     await page.locator('#btn-confirm').click();
+    assert.equal(await page.locator('#result-modal').isVisible(), false, '还有未答题时不自动出成绩');
     await page.locator('#btn-prev').click();
     await page.locator('#quiz-options .option[data-letter="A"]').click();
     await page.locator('#btn-confirm').click();
-    await page.locator('#btn-next').click();
-    await page.locator('#btn-next').click();
-    assert.equal(await page.locator('#result-modal').isVisible(), true);
+    assert.equal(await page.locator('#result-modal').isVisible(), true, '补完最后一道未答题应自动出成绩');
     assert.equal(norm(await page.locator('#result-answered').textContent()), '2 / 2');
     assert.equal(norm(await page.locator('#result-correct').textContent()), '1');
     assert.equal(norm(await page.locator('#result-wrong').textContent()), '1');
@@ -310,6 +318,30 @@ await run('完成最后一道题出成绩；未答完可继续答题；再抽一
     assert.equal(session.ids.length, 100);
     assert.equal(new Set(session.ids).size, 100);
     assert.deepEqual(session.answers, {});
+    assert.deepEqual(page._errors, []);
+  } finally {
+    await ctx.close();
+  }
+});
+
+await run('双击“完成”不会把成绩弹层闪关；稍后点遮罩可关闭', async () => {
+  const seededAnswers = {
+    [qSingleA.id]: { selected: 'A', confirmed: true, correct: false },
+    [qSingleB.id]: { selected: 'A', confirmed: true, correct: true },
+  };
+  const { ctx, page } = await newPage(browser, {
+    seed: makeSession([qSingleA.id, qSingleB.id], 1, seededAnswers),
+  });
+  try {
+    await openApp(page, base);
+    assert.equal(norm(await page.locator('#btn-next').textContent()), '完成');
+    const box = await page.locator('#btn-next').boundingBox();
+    await page.mouse.dblclick(box.x + box.width / 2, box.y + box.height / 2);
+    await page.waitForTimeout(150);
+    assert.equal(await page.locator('#result-modal').isVisible(), true, '第二击不应把刚打开的弹层关掉');
+    await page.waitForTimeout(450);
+    await page.mouse.click(8, 8);
+    assert.equal(await page.locator('#result-modal').isVisible(), false, '超过防抖时间后点遮罩可关闭');
     assert.deepEqual(page._errors, []);
   } finally {
     await ctx.close();

@@ -72,9 +72,10 @@ def test_every_question_is_valid(bank):
             assert list(q["options"].keys()) == ["A", "B", "C", "D"]
             for letter, text in q["options"].items():
                 assert text.strip(), f"{q['id']} 选项 {letter} 为空"
-                assert not re.search(r"(?:^|\s)[A-D]\s*[．.、]\s*\S", text), (
-                    f"{q['id']} 选项 {letter} 残留选项标记: {text!r}"
-                )
+                for later in "ABCD"["ABCD".index(letter) + 1:]:
+                    assert not parse_docx._find_marker(text, later, 0), (
+                        f"{q['id']} 选项 {letter} 残留后续选项标记 {later}: {text!r}"
+                    )
             ans = q["answer"]
             assert ans and list(ans) == sorted(set(ans))
             assert all(c in "ABCD" for c in ans)
@@ -162,3 +163,78 @@ def test_cli_generates_data_js(tmp_path):
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert out.read_text(encoding="utf-8").startswith("window.QUESTION_BANK = ")
     assert "734" in proc.stdout
+
+
+def test_reference_letters_in_option_text_are_not_split():
+    """选项文本里的引用（如 “以 B 为基础的观点”）不能被误拆成新选项。"""
+    lines = [
+        "1．题干( )。",
+        "A．以 B 为基础的观点",
+        "B，实践",
+        "C．认识",
+        "D．真理",
+    ]
+    qs = parse_docx.parse_question_section(lines, {1: "B"}, {1})
+    assert len(qs) == 1
+    assert qs[0]["options"] == {
+        "A": "以 B 为基础的观点",
+        "B": "实践",
+        "C": "认识",
+        "D": "真理",
+    }
+
+
+def test_quoted_option_marker_in_earlier_option_is_valid():
+    """选项 A 中引用 “A．的表述” 不应被当成残留标记而校验失败。"""
+    bank = {
+        "meta": {"source": "x", "total": 1, "single": 1, "multi": 0},
+        "units": [{
+            "id": "u0",
+            "title": "导论",
+            "questions": [{
+                "id": "u0-s-1", "type": "single", "num": 1, "stem": "题干( )。",
+                "options": {"A": "参考 A．的表述", "B": "实践", "C": "认识", "D": "真理"},
+                "answer": "B",
+            }],
+        }],
+    }
+    assert parse_docx.validate_bank(bank) == []
+
+
+def test_validate_flags_leaked_answer_and_later_markers():
+    base_q = {
+        "id": "u0-s-1", "type": "single", "num": 1, "stem": "题干( )。",
+        "options": {"A": "甲", "B": "乙", "C": "丙", "D": "丁"}, "answer": "B",
+    }
+
+    def bank_with(**overrides):
+        q = {**base_q, **overrides}
+        return {"meta": {"source": "x", "total": 1, "single": 1, "multi": 0},
+                "units": [{"id": "u0", "title": "导论", "questions": [q]}]}
+
+    leaked = parse_docx.validate_bank(bank_with(stem="其实质是(  B )。"))
+    assert any("答案泄漏" in e for e in leaked)
+    residue = parse_docx.validate_bank(bank_with(options={**base_q["options"], "A": "甲 B．乙"}))
+    assert any("残留后续选项标记" in e for e in residue)
+    stem_residue = parse_docx.validate_bank(bank_with(stem="题干 B．选项"))
+    assert any("题干残留选项标记" in e for e in stem_residue)
+
+
+def test_prefilled_answer_letters_removed_from_stems(bank):
+    leaked = []
+    for unit in bank["units"]:
+        for q in unit["questions"]:
+            m = parse_docx.BLANK_LETTER_RE.search(q["stem"])
+            if m:
+                leaked.append((q["id"], m.group(0)))
+    assert leaked == [], f"题干仍含预填答案字母: {leaked}"
+
+    q12 = find(bank, "u5", "single", 12)
+    assert q12["answer"] == "D"
+    assert "(   )" in q12["stem"]
+    assert "D" not in q12["stem"].split("其实质是")[-1]
+    for num, num_answer in [(15, "C"), (16, "C"), (18, "C"), (24, "C")]:
+        q = find(bank, "u5", "single", num)
+        assert q["answer"] == num_answer
+        assert parse_docx.BLANK_LETTER_RE.search(q["stem"]) is None
+        assert "(" in q["stem"] and ")" in q["stem"]
