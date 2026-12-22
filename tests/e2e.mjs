@@ -395,6 +395,64 @@ await run('390×844 手机视口：刷题/题库/详情均无横向溢出', asyn
   }
 });
 
+await run('PWA：manifest 与图标齐全，Service Worker 预缓存并支持断网使用', async () => {
+  // manifest 与图标文件
+  const manifest = JSON.parse(await fs.readFile(path.join(ROOT, 'manifest.webmanifest'), 'utf8'));
+  assert.equal(manifest.name, '马原刷题');
+  assert.equal(manifest.display, 'standalone');
+  assert.equal(manifest.start_url, './');
+  assert.equal(manifest.scope, './');
+  assert.ok(manifest.icons.some((i) => i.sizes === '192x192'));
+  assert.ok(manifest.icons.some((i) => i.sizes === '512x512'));
+  for (const icon of manifest.icons) {
+    await fs.access(path.join(ROOT, icon.src.replace(/^\.\//, '')));
+  }
+  const html = await fs.readFile(path.join(ROOT, 'index.html'), 'utf8');
+  assert.match(html, /rel="manifest"/);
+  assert.match(html, /apple-touch-icon/);
+
+  const { ctx, page } = await newPage(browser);
+  try {
+    await openApp(page, base);
+    // 等 SW 安装激活并接管页面
+    await page.evaluate(() => navigator.serviceWorker.ready.then(() => true));
+    if (!(await page.evaluate(() => Boolean(navigator.serviceWorker.controller)))) {
+      await page.reload({ waitUntil: 'load' });
+    }
+    await page.waitForFunction(() => Boolean(navigator.serviceWorker.controller), null, { timeout: 5000 });
+
+    const cached = await page.evaluate(async () => {
+      const out = {};
+      for (const name of await caches.keys()) {
+        const cache = await caches.open(name);
+        out[name] = (await cache.keys()).map((req) => new URL(req.url).pathname);
+      }
+      return out;
+    });
+    const paths = cached['shuti-v1'] || [];
+    for (const asset of ['/', '/index.html', '/styles.css', '/quiz-core.js', '/app.js', '/data.js', '/manifest.webmanifest', '/icons/icon-192.png', '/icons/icon-512.png']) {
+      assert.ok(paths.includes(asset), `预缓存缺少 ${asset}: ${JSON.stringify(paths)}`);
+    }
+
+    // 断网刷新仍可进入并答题
+    await ctx.setOffline(true);
+    await page.reload({ waitUntil: 'load' });
+    await page.waitForSelector('#view-quiz', { timeout: 5000 });
+    assert.equal(norm(await page.locator('#quiz-progress').textContent()), '第 1 / 100 题');
+    const session = await readSession(page);
+    const q = BY_ID.get(session.ids[0]);
+    const letter = q.type === 'single' ? q.answer : q.answer[0];
+    await page.locator(`#quiz-options .option[data-letter="${letter}"]`).click();
+    await page.locator('#btn-confirm').click();
+    assert.equal(await page.locator('#quiz-feedback').isVisible(), true, '离线状态下也能正常作答');
+    assert.equal(await page.locator('#btn-confirm').isDisabled(), true);
+    await ctx.setOffline(false);
+    assert.deepEqual(page._errors, []);
+  } finally {
+    await ctx.close();
+  }
+});
+
 await browser.close();
 server.close();
 
