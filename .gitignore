@@ -1,0 +1,9 @@
+# 本地调试与工具产物
+_debug_*
+.superpowers/
+node_modules/
+__pycache__/
+.pytest_cache/
+*.pyc
+test-results/
+playwright-report/
