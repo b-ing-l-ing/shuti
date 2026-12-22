@@ -24,7 +24,10 @@ function startServer() {
   const server = http.createServer(async (req, res) => {
     try {
       const urlPath = decodeURIComponent(new URL(req.url, 'http://x').pathname);
-      const rel = urlPath === '/' ? 'index.html' : urlPath.replace(/^\/+/, '');
+      let rel;
+      if (urlPath === '/' || urlPath === '/shuti' || urlPath === '/shuti/') rel = 'index.html';
+      else if (urlPath.startsWith('/shuti/')) rel = urlPath.slice('/shuti/'.length);
+      else rel = urlPath.replace(/^\/+/, '');
       const file = path.resolve(ROOT, rel);
       if (!file.startsWith(ROOT)) {
         res.writeHead(403);
@@ -184,7 +187,12 @@ await run('单选：错选标红并标出正确项；确认后锁定；计数/�
     assert.equal(st.B.selected, true);
     await page.locator('#quiz-options .option[data-letter="A"]').click();
 
-    await page.locator('#btn-confirm').click();
+    // 连点两次确认也不应重复计错或改写答案
+    await page.evaluate(() => {
+      const btn = document.querySelector('#btn-confirm');
+      btn.click();
+      btn.click();
+    });
     st = await allOptionStates(page);
     assert.equal(st.C.correct, true, '正确项应淡绿');
     assert.equal(st.A.wrong, true, '错选项应标红');
@@ -446,6 +454,50 @@ await run('PWA：manifest 与图标齐全，Service Worker 预缓存并支持断
     await page.locator('#btn-confirm').click();
     assert.equal(await page.locator('#quiz-feedback').isVisible(), true, '离线状态下也能正常作答');
     assert.equal(await page.locator('#btn-confirm').isDisabled(), true);
+    await ctx.setOffline(false);
+    assert.deepEqual(page._errors, []);
+  } finally {
+    await ctx.close();
+  }
+});
+
+await run('子路径部署模拟 /shuti/（对应 GitHub Pages 项目站点）可安装可离线', async () => {
+  const { ctx, page } = await newPage(browser);
+  try {
+    await page.goto(base + '/shuti/index.html', { waitUntil: 'load' });
+    await page.waitForSelector('#view-quiz', { timeout: 5000 });
+    assert.equal(norm(await page.locator('#quiz-progress').textContent()), '第 1 / 100 题');
+    const hrefs = await page.evaluate(() => ({
+      manifest: new URL(document.querySelector('link[rel="manifest"]').href).pathname,
+      icon: new URL(document.querySelector('link[rel="apple-touch-icon"]').href).pathname,
+    }));
+    assert.equal(hrefs.manifest, '/shuti/manifest.webmanifest');
+    assert.equal(hrefs.icon, '/shuti/icons/apple-touch-icon.png');
+
+    const reg = await page.evaluate(async () => {
+      const registration = await navigator.serviceWorker.ready;
+      return { scope: registration.scope, script: registration.active && registration.active.scriptURL };
+    });
+    assert.ok(reg.scope.endsWith('/shuti/'), `SW scope 应为 /shuti/: ${reg.scope}`);
+    assert.ok(reg.script.endsWith('/shuti/sw.js'), `SW 脚本应位于 /shuti/sw.js: ${reg.script}`);
+    if (!(await page.evaluate(() => Boolean(navigator.serviceWorker.controller)))) {
+      await page.reload({ waitUntil: 'load' });
+    }
+    await page.waitForFunction(() => Boolean(navigator.serviceWorker.controller), null, { timeout: 5000 });
+
+    const cached = await page.evaluate(async () => {
+      const names = await caches.keys();
+      const cache = await caches.open(names.find((n) => n.startsWith('shuti-')) || names[0]);
+      return (await cache.keys()).map((req) => new URL(req.url).pathname);
+    });
+    for (const asset of ['/shuti/index.html', '/shuti/app.js', '/shuti/data.js', '/shuti/manifest.webmanifest']) {
+      assert.ok(cached.includes(asset), `子路径缓存缺少 ${asset}: ${JSON.stringify(cached)}`);
+    }
+
+    await ctx.setOffline(true);
+    await page.reload({ waitUntil: 'load' });
+    await page.waitForSelector('#view-quiz', { timeout: 5000 });
+    assert.equal(norm(await page.locator('#quiz-progress').textContent()), '第 1 / 100 题');
     await ctx.setOffline(false);
     assert.deepEqual(page._errors, []);
   } finally {
